@@ -66,6 +66,7 @@
       <video id="video" playsinline muted></video>
       <div id="flash"></div>
     </div>
+    <p class="info" style="margin:8px 2px">QRを画面の中央に写し、相手の画面の明るさを最大にして、15〜25cm離して止めてください。</p>
     <div class="seg" id="seg-scan">
       <button type="button" data-s="午前">午前</button>
       <button type="button" data-s="午後">午後</button>
@@ -81,10 +82,10 @@
 </main>
 
 <canvas id="canvas" class="hidden"></canvas>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
 <script>
 // ★代表の方が一度だけ書き換える場所(空のままでも画面の「送信先の設定」から入力できます)
-const DEFAULT_ENDPOINT = "";
+const DEFAULT_ENDPOINT = "https://script.google.com/macros/s/AKfycbzY5NnfQgB0yeqT1KTWxPBPwjzZoieFJegPyryXm2ohinX3yJFxUcHv6Dv53IZMCSIPgg/exec";
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -147,7 +148,12 @@ $("retry").onclick = () => flushQueue(true);
 
 async function startCamera() {
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+    try {
+      const tr = stream.getVideoTracks()[0];
+      const caps = tr.getCapabilities ? tr.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes("continuous")) await tr.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+    } catch (e) {}
     const v = $("video");
     v.srcObject = stream;
     await v.play();
@@ -162,22 +168,41 @@ function stopCamera() {
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
 }
 
-function tick() {
+let detector = null, detecting = false, lastTry = 0;
+try { if ("BarcodeDetector" in window) detector = new BarcodeDetector({ formats: ["qr_code"] }); } catch (e) { detector = null; }
+
+function scanWithJsQR(v) {
+  if (typeof jsQR === "undefined") return null;
+  const w = v.videoWidth, h = v.videoHeight;
+  if (!w || !h) return null;
+  const c = $("canvas"), ctx = c.getContext("2d", { willReadFrequently: true });
+  const scale = Math.min(1, 1024 / w);
+  c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+  ctx.drawImage(v, 0, 0, c.width, c.height);
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  const code = jsQR(img.data, c.width, c.height, { inversionAttempts: "attemptBoth" });
+  return code && code.data ? code.data : null;
+}
+
+async function tick() {
   if (!running) return;
   const v = $("video");
-  if (v.readyState === v.HAVE_ENOUGH_DATA) {
-    const c = $("canvas"), ctx = c.getContext("2d", { willReadFrequently: true });
-    const w = v.videoWidth, h = v.videoHeight;
-    // 処理を軽くするため縮小
-    const scale = Math.min(1, 640 / w);
-    c.width = Math.round(w * scale); c.height = Math.round(h * scale);
-    ctx.drawImage(v, 0, 0, c.width, c.height);
-    const img = ctx.getImageData(0, 0, c.width, c.height);
-    const code = jsQR(img.data, c.width, c.height, { inversionAttempts: "dontInvert" });
-    if (code && code.data && Date.now() - lastScanAt > 1200) {
-      lastScanAt = Date.now();
-      handle(code.data);
-    }
+  const t = Date.now();
+  if (v.readyState === v.HAVE_ENOUGH_DATA && !detecting && t - lastTry > 120) {
+    lastTry = t; detecting = true;
+    try {
+      let text = null;
+      if (detector) {
+        try {
+          const found = await detector.detect(v);
+          if (found.length) text = found[0].rawValue;
+        } catch (e) { detector = null; }
+      }
+      if (!text) text = scanWithJsQR(v);
+      if (text && Date.now() - lastScanAt > 1200) { lastScanAt = Date.now(); handle(text); }
+    } catch (e) {
+      /* 1回失敗しても読み取りを止めない */
+    } finally { detecting = false; }
   }
   requestAnimationFrame(tick);
 }
