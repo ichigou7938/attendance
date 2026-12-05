@@ -18,6 +18,8 @@
   button { width:100%; font-size:18px; font-weight:700; padding:16px; border:0; border-radius:12px; background:var(--main); color:#fff; margin-top:14px; }
   button.sub { background:#e3e8ee; color:var(--text); font-weight:600; font-size:15px; padding:12px; }
   .hidden { display:none; }
+  select { width:100%; font-size:18px; padding:12px; border:1px solid #c5ccd3; border-radius:10px; background:#fff; color:var(--text); }
+  #event-scan { margin:8px 0 4px; }
   .seg { display:flex; gap:8px; margin:6px 0 4px; }
   .seg button { margin:0; padding:14px; background:#e3e8ee; color:var(--text); font-size:18px; }
   .seg button.on { background:var(--main); color:#fff; }
@@ -46,6 +48,8 @@
     <input id="coach" type="text" placeholder="例:山田 太郎" autocomplete="off">
     <label for="ldate">講習日</label>
     <input id="ldate" type="date">
+    <label for="event">行事</label>
+    <select id="event"></select>
     <label>午前・午後</label>
     <div class="seg" id="seg-setup">
       <button type="button" data-s="午前">午前</button>
@@ -67,6 +71,7 @@
       <div id="flash"></div>
     </div>
     <p class="info" style="margin:8px 2px">QRを画面の中央に写し、相手の画面の明るさを最大にして、15〜25cm離して止めてください。</p>
+    <select id="event-scan"></select>
     <div class="seg" id="seg-scan">
       <button type="button" data-s="午前">午前</button>
       <button type="button" data-s="午後">午後</button>
@@ -93,7 +98,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
 };
 
-let coach = "", ldate = "", endpoint = "", session = "";
+let coach = "", ldate = "", endpoint = "", session = "", eventName = "";
 let records = [];   // {no, raw, time, sent}
 let seenSession = new Set();
 let lastScanAt = 0, stream = null, running = false;
@@ -112,6 +117,14 @@ $("coach").value = store.get("coach", "");
 $("ldate").value = today();
 $("endpoint").value = store.get("endpoint", DEFAULT_ENDPOINT);
 
+const EVENTS = ["準指導員養成講習会", "正指導員養成講習会", "指導実習", "指導員研修会", "検定員クリニック", "認定指導員研修会"];
+["event", "event-scan"].forEach(id => { $(id).innerHTML = EVENTS.map(n => "<option>" + n + "</option>").join(""); });
+eventName = store.get("event", EVENTS[0]);
+if (!EVENTS.includes(eventName)) eventName = EVENTS[0];
+$("event").value = eventName; $("event-scan").value = eventName;
+$("event").onchange = () => { eventName = $("event").value; $("event-scan").value = eventName; store.set("event", eventName); };
+$("event-scan").onchange = () => { eventName = $("event-scan").value; $("event").value = eventName; store.set("event", eventName); };
+
 session = store.get("session", new Date().getHours() < 12 ? "午前" : "午後");
 if (new Date().getHours() >= 5) session = new Date().getHours() < 12 ? "午前" : "午後";
 function paintSeg() {
@@ -127,6 +140,7 @@ function keyOf() { return "rec_" + ldate + "_" + coach; }
 
 $("start").onclick = async () => {
   coach = $("coach").value.trim();
+  eventName = $("event").value;
   ldate = $("ldate").value;
   endpoint = $("endpoint").value.trim() || DEFAULT_ENDPOINT;
   if (!coach) { alert("コーチ名を入れてください"); return; }
@@ -134,7 +148,7 @@ $("start").onclick = async () => {
   store.set("coach", coach);
   store.set("endpoint", endpoint);
   records = store.get(keyOf(), []);
-  seenSession = new Set(records.map(r => r.session + r.no));
+  seenSession = new Set(records.map(r => (r.event || "") + "|" + r.session + "|" + r.no));
   showWho();
   render();
   $("setup").classList.add("hidden");
@@ -218,9 +232,10 @@ function extractMemberNo(text) {
 function handle(raw) {
   const no = extractMemberNo(raw);
   if (!no) { flash("会員番号が\n読めません", "bad"); beep(200); return; }
-  if (seenSession.has(session + no)) { flash(no + "\n" + session + " 読み取り済み", "dup"); beep(300); return; }
-  seenSession.add(session + no);
-  records.unshift({ no, raw, session, time: nowStr(), sent: false });
+  const k = eventName + "|" + session + "|" + no;
+  if (seenSession.has(k)) { flash(no + "\n" + session + " 読み取り済み", "dup"); beep(300); return; }
+  seenSession.add(k);
+  records.unshift({ no, raw, session, event: eventName, time: nowStr(), sent: false });
   store.set(keyOf(), records);
   flash(no + "\n✔ " + session, "");
   beep(880); if (navigator.vibrate) navigator.vibrate(120);
@@ -247,7 +262,7 @@ function render() {
   const unsent = records.filter(r => !r.sent).length;
   $("count").textContent = records.length + "人(未送信 " + unsent + ")";
   $("list").innerHTML = records.map(r =>
-    "<li><span>" + r.no + "<small>" + r.session + " " + r.time.slice(11) + "</small></span>" +
+    "<li><span>" + r.no + "<small>" + r.session + " " + r.time.slice(11) + " " + (r.event || "") + "</small></span>" +
     "<span class='badge " + (r.sent ? "b-ok'>送信済み" : "b-wait'>未送信") + "</span></li>"
   ).join("");
 }
@@ -265,7 +280,7 @@ async function flushQueue(manual) {
         await fetch(endpoint, {
           method: "POST", mode: "no-cors",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ lectureDate: ldate, session: r.session, coach, memberNo: r.no, raw: r.raw, scannedAt: r.time })
+          body: JSON.stringify({ lectureDate: ldate, session: r.session, event: r.event || "", coach, memberNo: r.no, raw: r.raw, scannedAt: r.time })
         });
         r.sent = true;
         store.set(keyOf(), records);
