@@ -14,7 +14,7 @@
   h1 { font-size:20px; margin:8px 0 16px; }
   .card { background:var(--card); border-radius:14px; padding:16px; margin-bottom:14px; box-shadow:0 1px 3px rgba(0,0,0,.08); }
   label { display:block; font-weight:600; margin:10px 0 6px; }
-  input[type=text], input[type=date], input[type=url] { width:100%; font-size:18px; padding:12px; border:1px solid #c5ccd3; border-radius:10px; }
+  input[type=text], input[type=date], input[type=url], input[type=password] { width:100%; font-size:18px; padding:12px; border:1px solid #c5ccd3; border-radius:10px; }
   button { width:100%; font-size:18px; font-weight:700; padding:16px; border:0; border-radius:12px; background:var(--main); color:#fff; margin-top:14px; }
   button.sub { background:#e3e8ee; color:var(--text); font-weight:600; font-size:15px; padding:12px; }
   .hidden { display:none; }
@@ -32,7 +32,8 @@
   #flash.bad { background:rgba(198,40,40,.88); }
   .bar { display:flex; justify-content:space-between; font-size:14px; margin:8px 2px; }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:700; }
-  .b-ok { background:#dff3e4; color:var(--ok); } .b-wait { background:#fdeccd; color:var(--warn); }
+  .b-ok { background:#dff3e4; color:var(--ok); } .b-wait { background:#fdeccd; color:var(--warn); } .b-ng { background:#fbdcdc; color:var(--ng); }
+  #status { background:#fbdcdc; color:var(--ng); border-radius:10px; padding:10px 12px; margin:0 0 12px; font-weight:700; }
   ul { list-style:none; padding:0; margin:0; }
   li { display:flex; justify-content:space-between; align-items:center; padding:10px 2px; border-bottom:1px solid #eef1f4; font-size:17px; }
   li small { color:#6b7783; display:block; font-size:12px; }
@@ -41,6 +42,7 @@
 <body>
 <main>
   <h1>⛷ 出席読取</h1>
+  <p id="status" class="hidden" role="alert"></p>
 
   <!-- 1. 初期設定(朝に一回だけ) -->
   <section id="setup" class="card">
@@ -48,6 +50,8 @@
     <input id="coach" type="text" placeholder="例:山田 太郎" autocomplete="off">
     <label for="ldate">講習日</label>
     <input id="ldate" type="date">
+    <label for="authkey">合言葉</label>
+    <input id="authkey" type="password" placeholder="代表の方から聞いた合言葉" autocomplete="off">
     <label for="event">行事</label>
     <select id="event"></select>
     <label>午前・午後</label>
@@ -60,7 +64,7 @@
     <details style="margin-top:12px">
       <summary class="info">送信先の設定(代表の方が最初に一回だけ)</summary>
       <label for="endpoint">送信先URL</label>
-      <input id="endpoint" type="url" placeholder="https://script.google.com/macros/s/.../exec">
+      <input id="endpoint" type="url" placeholder="通常は空欄(コードの設定を使います)">
     </details>
   </section>
 
@@ -83,25 +87,45 @@
     </div>
     <button class="sub" id="retry">未送信を今すぐ再送する</button>
     <button class="sub" id="back">コーチ名・講習日を変える</button>
+    <button class="sub" id="resend-all">この端末の記録をすべて送り直す</button>
   </section>
 </main>
 
 <canvas id="canvas" class="hidden"></canvas>
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" integrity="sha256-vEDIoVGWI2sjFNsIVvcsoLSZgM1UE7jIUqc0n1/uCFk=" crossorigin="anonymous"></script>
 <script>
-// ★代表の方が一度だけ書き換える場所(空のままでも画面の「送信先の設定」から入力できます)
+// ★代表の方が一度だけ書き換える場所(Apps Script のウェブアプリURL)
 const DEFAULT_ENDPOINT = "https://script.google.com/macros/s/AKfycbzY5NnfQgB0yeqT1KTWxPBPwjzZoieFJegPyryXm2ohinX3yJFxUcHv6Dv53IZMCSIPgg/exec";
 
 const $ = (id) => document.getElementById(id);
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }
 };
 
-let coach = "", ldate = "", endpoint = "", session = "", eventName = "";
-let records = [];   // {no, raw, time, sent}
-let seenSession = new Set();
+let coach = "", ldate = "", session = "", eventName = "", authKey = store.get("authKey", "");
 let lastScanAt = 0, stream = null, running = false;
+
+// 記録は「講習日+コーチ名」ごとに保存する。送信時はこのキーの日付・コーチ名を使う
+const REC_KEY = /^rec_(\d{4}-\d{2}-\d{2})_(.*)$/;
+const cache = new Map();   // 端末に保存できない場合も、画面を開いている間は失わない
+function load(key) {
+  if (!cache.has(key)) cache.set(key, store.get(key, []));
+  return cache.get(key);   // {no, session, event, time, sent, dup, error}
+}
+function save(key) {
+  if (!store.set(key, load(key))) alert("この端末に記録を保存できません。画面を閉じずに、電波のある場所で送信してください。");
+}
+function recKeys() {
+  const keys = new Set(cache.keys());
+  try {
+    for (let i = 0; i < localStorage.length; i++) keys.add(localStorage.key(i));
+  } catch {}
+  return [...keys].filter(k => REC_KEY.test(k)).sort();
+}
+
+const isScriptUrl = (u) => u.startsWith("https://script.google.com/") && u.endsWith("/exec");
+const endpointUrl = () => store.get("endpointOverride", "") || DEFAULT_ENDPOINT;
 
 function today() {
   const d = new Date(), p = (n) => String(n).padStart(2, "0");
@@ -115,7 +139,9 @@ function nowStr() {
 // 初期値
 $("coach").value = store.get("coach", "");
 $("ldate").value = today();
-$("endpoint").value = store.get("endpoint", DEFAULT_ENDPOINT);
+$("authkey").value = authKey;
+$("endpoint").value = store.get("endpointOverride", "");
+try { localStorage.removeItem("endpoint"); } catch {}   // 旧版が保存したURLは使わない
 
 const EVENTS = ["準指導員養成講習会", "正指導員養成講習会", "指導実習", "指導員研修会", "検定員クリニック", "認定指導員研修会"];
 ["event", "event-scan"].forEach(id => { $(id).innerHTML = EVENTS.map(n => "<option>" + n + "</option>").join(""); });
@@ -125,13 +151,15 @@ $("event").value = eventName; $("event-scan").value = eventName;
 $("event").onchange = () => { eventName = $("event").value; $("event-scan").value = eventName; store.set("event", eventName); };
 $("event-scan").onchange = () => { eventName = $("event-scan").value; $("event").value = eventName; store.set("event", eventName); };
 
-session = store.get("session", new Date().getHours() < 12 ? "午前" : "午後");
-if (new Date().getHours() >= 5) session = new Date().getHours() < 12 ? "午前" : "午後";
+// 手で選んだ午前・午後は、同じ日の同じ時間帯(12時の前か後)の間だけ引き継ぐ
+const clockHalf = () => new Date().getHours() < 12 ? "午前" : "午後";
+const pick = store.get("sessionPick", null);
+session = pick && pick.date === today() && pick.half === clockHalf() ? pick.value : clockHalf();
 function paintSeg() {
   document.querySelectorAll(".seg button").forEach(b => b.classList.toggle("on", b.dataset.s === session));
 }
 document.querySelectorAll(".seg button").forEach(b => b.onclick = () => {
-  session = b.dataset.s; store.set("session", session); paintSeg(); showWho();
+  session = b.dataset.s; store.set("sessionPick", { date: today(), half: clockHalf(), value: session }); paintSeg(); showWho();
 });
 function showWho() { $("who").textContent = coach + " / " + ldate + " / " + session; }
 paintSeg();
@@ -139,26 +167,33 @@ paintSeg();
 function keyOf() { return "rec_" + ldate + "_" + coach; }
 
 $("start").onclick = async () => {
-  coach = $("coach").value.trim();
-  eventName = $("event").value;
-  ldate = $("ldate").value;
-  endpoint = $("endpoint").value.trim() || DEFAULT_ENDPOINT;
-  if (!coach) { alert("コーチ名を入れてください"); return; }
-  if (!ldate) { alert("講習日を選んでください"); return; }
+  const name = $("coach").value.trim(), date = $("ldate").value, url = $("endpoint").value.trim();
+  if (!name) { alert("コーチ名を入れてください"); return; }
+  if (!date) { alert("講習日を選んでください"); return; }
+  if (url && !isScriptUrl(url)) { alert("送信先URLは https://script.google.com/ で始まり /exec で終わる形にしてください"); return; }
+  coach = name; ldate = date; eventName = $("event").value; authKey = $("authkey").value.trim();
   store.set("coach", coach);
-  store.set("endpoint", endpoint);
-  records = store.get(keyOf(), []);
-  seenSession = new Set(records.map(r => (r.event || "") + "|" + r.session + "|" + r.no));
+  store.set("authKey", authKey);
+  store.set("endpointOverride", url);
   showWho();
   render();
   $("setup").classList.add("hidden");
   $("scan").classList.remove("hidden");
-  await startCamera();
+  unlockAudio();
   flushQueue();
+  await startCamera();
 };
 
 $("back").onclick = () => { stopCamera(); $("scan").classList.add("hidden"); $("setup").classList.remove("hidden"); };
 $("retry").onclick = () => flushQueue(true);
+$("resend-all").onclick = async () => {
+  if (sending) { alert("送信中です。少し待ってからもう一度押してください"); return; }
+  if (!confirm("この端末に残っている記録をすべて送り直します。スプレッドシートに無い記録だけが追加されます。よろしいですか?")) return;
+  recKeys().forEach(key => { load(key).forEach(r => { r.sent = false; delete r.error; }); save(key); });
+  render();
+  const res = await flushQueue(true);
+  if (res) alert("追加 " + res.added + "件 / 登録済み " + res.dup + "件 / エラー " + res.failed + "件" + (res.stop ? "\n中断しました: " + res.stop + "\n残りは未送信のまま再送します" : ""));
+};
 
 async function startCamera() {
   try {
@@ -221,22 +256,21 @@ async function tick() {
   requestAnimationFrame(tick);
 }
 
-// QRの文字から7桁の会員番号を取り出す
+// QRの文字から会員番号(ちょうど7桁の数字)を取り出す。長い数字列は読み取らない
 function extractMemberNo(text) {
-  let m = text.match(/(?<!\d)\d{7}(?!\d)/);   // ちょうど7桁の数字
-  if (m) return m[0];
-  m = text.match(/\d{7}/);                    // 長い数字列に含まれる場合の予備
+  const m = text.match(/(?<!\d)\d{7}(?!\d)/);
   return m ? m[0] : null;
 }
 
 function handle(raw) {
   const no = extractMemberNo(raw);
   if (!no) { flash("会員番号が\n読めません", "bad"); beep(200); return; }
-  const k = eventName + "|" + session + "|" + no;
-  if (seenSession.has(k)) { flash(no + "\n" + session + " 読み取り済み", "dup"); beep(300); return; }
-  seenSession.add(k);
-  records.unshift({ no, raw, session, event: eventName, time: nowStr(), sent: false });
-  store.set(keyOf(), records);
+  const key = keyOf(), list = load(key);
+  if (list.some(r => r.no === no && r.session === session && (r.event || "") === eventName)) {
+    flash(no + "\n" + session + " 読み取り済み", "dup"); beep(300); return;
+  }
+  list.unshift({ no, session, event: eventName, time: nowStr(), sent: false });
+  save(key);
   flash(no + "\n✔ " + session, "");
   beep(880); if (navigator.vibrate) navigator.vibrate(120);
   render();
@@ -249,47 +283,98 @@ function flash(msg, cls) {
   f.className = "show " + cls;
   setTimeout(() => { f.className = ""; }, 700);
 }
+let audio = null;
+function unlockAudio() {
+  try {
+    if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state !== "running") audio.resume();
+  } catch {}
+}
 function beep(freq) {
   try {
-    const a = new (window.AudioContext || window.webkitAudioContext)();
-    const o = a.createOscillator(), g = a.createGain();
+    unlockAudio();
+    const o = audio.createOscillator(), g = audio.createGain();
     o.frequency.value = freq; g.gain.value = 0.15;
-    o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime + 0.12);
+    o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + 0.12);
   } catch {}
 }
 
+const esc = (s) => String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const unsentCount = (list) => list.filter(r => !r.sent).length;
+
 function render() {
-  const unsent = records.filter(r => !r.sent).length;
-  $("count").textContent = records.length + "人(未送信 " + unsent + ")";
-  $("list").innerHTML = records.map(r =>
-    "<li><span>" + r.no + "<small>" + r.session + " " + r.time.slice(11) + " " + (r.event || "") + "</small></span>" +
-    "<span class='badge " + (r.sent ? "b-ok'>送信済み" : "b-wait'>未送信") + "</span></li>"
-  ).join("");
+  if (!coach) return;
+  const current = keyOf(), records = load(current);
+  const others = recKeys().filter(k => k !== current).reduce((n, k) => n + unsentCount(load(k)), 0);
+  $("count").textContent = records.length + "人(未送信 " + unsentCount(records) + (others ? " / 他の日・コーチ分 " + others : "") + ")";
+  $("list").innerHTML = records.map(r => {
+    const badge = r.sent ? ["b-ok", r.dup ? "登録済み" : "送信済み"] : r.error ? ["b-ng", "エラー"] : ["b-wait", "未送信"];
+    return "<li><span>" + esc(r.no) + "<small>" + esc(r.session + " " + r.time.slice(11) + " " + (r.event || "")) +
+      (r.error ? " / " + esc(r.error) : "") + "</small></span><span class='badge " + badge[0] + "'>" + badge[1] + "</span></li>";
+  }).join("");
 }
 
-// 電波が弱い場所でも失わないよう、送れなかった分は端末に残して再送する
-let sending = false;
-async function flushQueue(manual) {
-  if (sending) return;
-  if (!endpoint) { if (manual) alert("送信先URLが未設定です"); return; }
-  sending = true;
+function setStatus(msg) {
+  $("status").textContent = msg;
+  $("status").classList.toggle("hidden", !msg);
+}
+
+// 受信側の返事(JSON)を読む。返事が読めない場合は例外にして、未送信のまま残す
+async function post(url, body) {
+  const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 30000);
   try {
-    for (const r of records.slice().reverse()) {
-      if (r.sent) continue;
-      try {
-        await fetch(endpoint, {
-          method: "POST", mode: "no-cors",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({ lectureDate: ldate, session: r.session, event: r.event || "", coach, memberNo: r.no, raw: r.raw, scannedAt: r.time })
-        });
-        r.sent = true;
-        store.set(keyOf(), records);
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(body),
+      signal: ac.signal
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return await res.json();
+  } finally { clearTimeout(timer); }
+}
+
+// 電波が弱い場所でも失わないよう、送れなかった分は端末に残して再送する。
+// 受信側が ok:true を返した記録だけを「送信済み」にする
+let sending = false, again = false;
+async function flushQueue(manual) {
+  if (sending) { again = true; return null; }
+  const url = endpointUrl();
+  if (!isScriptUrl(url)) { setStatus("送信先URLが未設定です(記録は端末に残っています)"); return null; }
+  sending = true;
+  const result = { added: 0, dup: 0, failed: 0, stop: "" };
+  try {
+    all: for (const key of recKeys()) {
+      const [, lectureDate, coachName] = key.match(REC_KEY);
+      for (const r of load(key).slice().reverse()) {
+        if (r.sent || (r.error && !manual)) continue;
+        let res;
+        try {
+          res = await post(url, { key: authKey, lectureDate, session: r.session, event: r.event || "", coach: coachName, memberNo: r.no, scannedAt: r.time });
+        } catch (e) {
+          result.stop = "送信できません(電波か受信側の問題)。自動で再送します";
+          break all;
+        }
+        if (res && res.ok === true) {
+          r.sent = true; r.dup = !!res.duplicate; delete r.error;
+          if (r.dup) result.dup++; else result.added++;
+        } else if (res && res.code === "invalid") {
+          r.error = res.error || "受け付けられません"; result.failed++;
+        } else {
+          result.stop = res && res.code === "auth" ? "合言葉が違います。「コーチ名・講習日を変える」から入れ直してください" : "受信側でエラーが起きました。自動で再送します";
+          break all;
+        }
+        save(key);
         render();
-      } catch (e) { break; }  // 通信できないときは次の機会に再送
+      }
     }
   } finally { sending = false; }
+  setStatus(result.stop || (result.failed ? "受け付けられない記録があります。代表の方に知らせてください" : ""));
+  if (again) { again = false; if (!result.stop) setTimeout(flushQueue, 0); }
+  return result;
 }
-setInterval(() => { if (records.some(r => !r.sent)) flushQueue(); }, 15000);
+const hasPending = () => recKeys().some(k => load(k).some(r => !r.sent && !r.error));
+setInterval(() => { if (hasPending()) flushQueue(); }, 15000);
 window.addEventListener("online", () => flushQueue());
 </script>
 </body>
